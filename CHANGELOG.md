@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Compared with usual: Packet Slapper keeps your last 100 results in its data folder and compares each test with your usual numbers (the median of your good tests from the last 7 days, once there are 5). Anything far off shows in the popup ("Unusual: ⬆ 43% of usual"), in a new Discord line ("📊 Compared with usual"), in the log, and Status shows your usual numbers. New "Alert: far off your usual numbers" setting (off by default). The usual numbers stay out of the Prometheus metrics.
+- Compared with your plan: new optional "Internet download speed" and "Internet upload speed" settings (what your plan promises). Each result then shows its share of your plan ("51% of plan") in Discord, the popup and the log, and Status shows your usual numbers as a share of plan.
+- Dispatcharr's own traffic during a test: when Dispatcharr was streaming while a test ran, the result shows how much it pulled from providers and sent to viewers outside your network meanwhile ("⬇ 8.1 Mbps from providers · ⬆ 12.4 Mbps to remote viewers"; viewers on your own network don't use your internet connection and aren't counted), in the popup, Discord and the log, so a low result can be told apart from a slow line. Read from Dispatcharr's own stream counters; it stays out of the Prometheus metrics.
+- Recheck before alerting (new setting, on by default): when a scheduled test trips a new alert, Packet Slapper tests again 5 minutes later and alerts only if the second test trips it too. The Discord post says whether it was confirmed or a blip, and Status shows a pending recheck. VPN alerts and failed tests are never held back, and Run speedtest now always reports at once.
+
 ## 2.2.1
 
 - The "New exit IP" note now also works across a Dispatcharr restart. The last exit IP is kept in the plugin's data folder as well as in Redis, because a new exit IP usually comes with a Gluetun restart, which often restarts Dispatcharr and starts its Redis empty.

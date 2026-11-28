@@ -10,6 +10,7 @@ directory. 1.3.0 is the last release for Dispatcharr older than 0.34.
 """
 
 import hashlib
+import ipaddress
 import json
 import shutil
 import logging
@@ -65,6 +66,8 @@ _local_alert_state = {}  # same, for active alerts
 _local_vpn_seen = {}     # same, for VPN check "Auto"
 _local_current_run = {}  # same, for the test in progress
 _local_last_exit_ip = {}  # same, for the last exit IP
+_local_recheck = {}      # same, for a pending recheck
+_history_lock = threading.Lock()
 
 _PROCESS_TOKEN = uuid.uuid4().hex[:8]
 _run_lock = threading.Lock()
@@ -101,6 +104,30 @@ _BUFFERING_MAX_EVENTS = 1000    # cap on events read per check
 # The exit IP of the last successful test, so a change (a new VPN server) can be pointed out.
 _LAST_EXIT_IP_KEY = "packet_slapper:last_exit_ip"
 _LAST_EXIT_IP_FILE = "last_exit_ip"  # same, in the data folder: survives a Dispatcharr restart
+# Dispatcharr's own internet traffic, read from the live proxy's counters in Redis before and
+# after a test: what it pulled from providers (per channel), and what it sent to viewers
+# outside your network (per client). Viewers on your own network don't use your internet
+# upload, so they aren't counted. (pattern, bytes field, client IP field)
+_PROVIDER_COUNTERS = (("live:channel:*:metadata", "total_bytes", None),)
+_VIEWER_COUNTERS = (("live:channel:*:clients:*", "bytes_sent", "ip_address"),
+                    ("vod_persistent_connection:*", "bytes_sent", "client_ip"))
+_TRAFFIC_MIN_MBPS = 0.1   # below this it isn't worth mentioning
+# Recent results, so each test can be compared with your usual numbers. Kept in the data
+# folder (not Redis) so a restart doesn't wipe them.
+_HISTORY_FILE = "history.json"
+_HISTORY_MAX = 100              # about 4 days at one test an hour
+_USUAL_WINDOW = 7 * 86400       # "usual" = the median of good tests from the last 7 days
+_USUAL_MIN_TESTS = 5            # fewer than this and there's no "usual" yet
+_USUAL_SPEED_SHARE = 0.6        # download/upload below 60% of usual is unusual
+_USUAL_PING_FACTOR = 2.0        # ping above 2x usual ...
+_USUAL_PING_MARGIN = 30.0       # ... and at least 30 ms above it is unusual
+_USUAL_LOSS_MARGIN = 2.0        # loss 2 points above usual is unusual
+# A scheduled test that trips a new alert is tested again before the alert goes out.
+_RECHECK_KEY = "packet_slapper:recheck"
+_RECHECK_DELAY = 300
+_RECHECK_TTL = 3600
+# Alerts a recheck may hold back. A VPN leak and a failed test are reported at once.
+_RECHECKABLE = ("download", "upload", "loss", "loaded", "bloat", "usual")
 _LEADER_TTL = 240       # seconds; longer than the slowest speedtest, and renewed during one
 _STATE_TTL = 300
 _RUN_TTL = 240
@@ -832,6 +859,245 @@ def _write_last_exit_ip(ip, logger):
         logger.debug("Packet Slapper: could not save the last exit IP", exc_info=True)
 
 
+def _history_path():
+    return os.path.join(PLUGIN_DATA_DIR, _HISTORY_FILE)
+
+
+def _load_history():
+    """Recent tests, oldest first: [{"at", "ok", "down", "up", "ping", "loss"}, ...]."""
+    try:
+        with open(_history_path(), encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    return [h for h in data if isinstance(h, dict) and isinstance(h.get("at"), (int, float))
+            and not isinstance(h.get("at"), bool)]
+
+
+def _add_to_history(entry, logger):
+    path = _history_path()
+    tmp = f"{path}.new.{os.getpid()}"
+    with _history_lock:
+        history = (_load_history() + [entry])[-_HISTORY_MAX:]
+        try:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(tmp, "w", encoding="utf-8") as fh:
+                json.dump(history, fh)
+            os.replace(tmp, path)
+        except (OSError, ValueError):
+            logger.debug("Packet Slapper: could not save the test history", exc_info=True)
+
+
+def _history_entry(summary):
+    return {
+        "at": time.time(), "ok": True,
+        "down": summary.get("download_mbps"), "up": summary.get("upload_mbps"),
+        "ping": summary.get("latency_ms"), "loss": summary.get("packet_loss"),
+    }
+
+
+def _median(values):
+    values = sorted(v for v in values if isinstance(v, (int, float)))
+    if not values:
+        return None
+    mid = len(values) // 2
+    return values[mid] if len(values) % 2 else (values[mid - 1] + values[mid]) / 2
+
+
+def _usual(history, now=None):
+    """Your usual numbers: medians of the good tests from the last 7 days, or None until
+    there are at least 5. Medians, so one bad evening doesn't move them."""
+    now = now or time.time()
+    recent = [h for h in history if now - h["at"] <= _USUAL_WINDOW]
+    good = [h for h in recent if h.get("ok")]
+    if len(good) < _USUAL_MIN_TESTS:
+        return None
+    return {
+        "tests": len(good),
+        "failed": len(recent) - len(good),
+        "download": _median(h.get("down") for h in good),
+        "upload": _median(h.get("up") for h in good),
+        "ping": _median(h.get("ping") for h in good),
+        "loss": _median(h.get("loss") for h in good),
+    }
+
+
+def _compare_with_usual(s, usual):
+    """[(short, detail), ...] for each number far off your usual. Empty when all look normal."""
+    out = []
+    for key, name, arrow in (("download", "Download", "\u2b07"), ("upload", "Upload", "\u2b06")):
+        value, normal = s.get(f"{key}_mbps"), usual.get(key)
+        if value is not None and normal and value < normal * _USUAL_SPEED_SHARE:
+            pct = round(100 * value / normal)
+            out.append((f"{arrow} {pct}% of usual",
+                        f"{name} {value:g} Mbps is {pct}% of your usual {normal:.0f} Mbps."))
+    ping, normal = s.get("latency_ms"), usual.get("ping")
+    if ping is not None and normal is not None and ping > max(normal * _USUAL_PING_FACTOR, normal + _USUAL_PING_MARGIN):
+        out.append((f"Ping {ping:.0f} ms (usual {normal:.0f})",
+                    f"Ping {ping:g} ms is far above your usual {normal:.0f} ms, often a far-away or busy server."))
+    loss, normal = s.get("packet_loss"), usual.get("loss")
+    if loss is not None and loss >= (normal or 0) + _USUAL_LOSS_MARGIN:
+        out.append((f"Loss {loss:g}% (usual {normal or 0:g}%)",
+                    f"Packet loss {loss:g}% is above your usual {normal or 0:g}%."))
+    return out
+
+
+def _fmt_usual(usual):
+    """'⬇ 881 · ⬆ 37 Mbps · ping 13 ms'"""
+    parts = []
+    if usual.get("download") is not None and usual.get("upload") is not None:
+        parts.append(f"\u2b07 {usual['download']:.0f} \u00b7 \u2b06 {usual['upload']:.0f} Mbps")
+    if usual.get("ping") is not None:
+        parts.append(f"ping {usual['ping']:.0f} ms")
+    return " \u00b7 ".join(parts)
+
+
+def _plan(settings, logger):
+    """{"download": Mbps, "upload": Mbps} from the Internet download/upload speed settings; either may be missing."""
+    plan = {}
+    for key in ("download", "upload"):
+        value = _threshold(settings, f"plan_{key}_mbps", logger)
+        if value is not None:
+            plan[key] = value
+    return plan
+
+
+def _pct_of_plan(value, plan_value):
+    return round(100 * value / plan_value) if value is not None and plan_value else None
+
+
+def _fmt_plan_share(s):
+    """'⬇ 90% · ⬆ 108% of plan' for a result (or for usual numbers), or None."""
+    plan = s.get("plan") or {}
+    parts = []
+    for key, arrow in (("download", "\u2b07"), ("upload", "\u2b06")):
+        pct = _pct_of_plan(s.get(f"{key}_mbps", s.get(key)), plan.get(key))
+        if pct is not None:
+            parts.append(f"{arrow} {pct}%")
+    return " \u00b7 ".join(parts) + " of plan" if parts else None
+
+
+def _note_usual(summary, logger):
+    """Add summary["usual"] (your usual numbers, from before this test) and
+    summary["vs_usual"] (what's far off them), then add this test to the history."""
+    usual = _usual(_load_history())
+    if usual:
+        summary["usual"] = usual
+        unusual = _compare_with_usual(summary, usual)
+        if unusual:
+            summary["vs_usual"] = [list(u) for u in unusual]
+    _add_to_history(_history_entry(summary), logger)
+
+
+def _is_local_ip(raw):
+    """True for an address on your own network (private, loopback, link-local). An unknown
+    address counts as outside, and so does carrier-grade NAT (100.64/10, as Tailscale uses)."""
+    try:
+        ip = ipaddress.ip_address(str(_s(raw) or "").strip())
+    except ValueError:
+        return False
+    if getattr(ip, "ipv4_mapped", None):
+        ip = ip.ipv4_mapped
+    if ip in ipaddress.ip_network("100.64.0.0/10"):
+        return False
+    return ip.is_private or ip.is_loopback or ip.is_link_local
+
+
+def _read_counters(client, counters, logger):
+    """{key: bytes} for every Redis hash matching the patterns, from the named field.
+    With an IP field, hashes for clients on your own network are left out."""
+    out = {}
+    for pattern, field, ip_field in counters:
+        for raw in client.scan_iter(match=pattern, count=200):
+            key = _s(raw)
+            try:
+                value = client.hget(key, field)
+                if value is not None and ip_field and _is_local_ip(client.hget(key, ip_field)):
+                    continue
+            except Exception:
+                continue  # not a hash
+            if value is None:
+                continue
+            try:
+                out[key] = int(float(_s(value)))
+            except ValueError:
+                pass
+    return out
+
+
+def _traffic_snapshot(logger):
+    """(provider counters, viewer counters, time), or None without Redis."""
+    client = _get_redis_client(logger)
+    if client is None:
+        return None
+    try:
+        return (_read_counters(client, _PROVIDER_COUNTERS, logger),
+                _read_counters(client, _VIEWER_COUNTERS, logger), time.time())
+    except Exception:
+        logger.debug("Packet Slapper: could not read Dispatcharr's stream counters", exc_info=True)
+        return None
+
+
+def _counter_mbps(before, after, seconds):
+    sent = 0
+    for key, now in after.items():
+        was = before.get(key, 0)
+        sent += now - was if now >= was else now  # a counter that went back started over
+    return round(sent * 8 / seconds / 1e6, 1)
+
+
+def _traffic_during(before, after):
+    """{"from_providers": Mbps, "to_viewers": Mbps} (viewers outside your network) that
+    Dispatcharr itself moved over the internet between two
+    snapshots, or None when it was idle or the counters couldn't be read. Viewers who left
+    during the test aren't counted, so this can only under-count."""
+    if not before or not after or after[2] - before[2] <= 0:
+        return None
+    seconds = after[2] - before[2]
+    traffic = {"from_providers": _counter_mbps(before[0], after[0], seconds),
+               "to_viewers": _counter_mbps(before[1], after[1], seconds)}
+    return traffic if max(traffic.values()) >= _TRAFFIC_MIN_MBPS else None
+
+
+def _fmt_traffic(t, short=False):
+    """'⬇ 8.1 Mbps from providers · ⬆ 12.4 Mbps to remote viewers' (or 'Dispatcharr ⬇ 8.1 ⬆ 12.4 Mbps')."""
+    down, up = t.get("from_providers") or 0, t.get("to_viewers") or 0
+    if short:
+        parts = ([f"\u2b07 {down:g}"] if down >= _TRAFFIC_MIN_MBPS else []) + \
+                ([f"\u2b06 {up:g}"] if up >= _TRAFFIC_MIN_MBPS else [])
+        return "Dispatcharr " + " ".join(parts) + " Mbps"
+    parts = ([f"\u2b07 {down:g} Mbps from providers"] if down >= _TRAFFIC_MIN_MBPS else []) + \
+            ([f"\u2b06 {up:g} Mbps to remote viewers"] if up >= _TRAFFIC_MIN_MBPS else [])
+    return " \u00b7 ".join(parts)
+
+
+def _get_recheck(logger):
+    client = _get_redis_client(logger)
+    if client is not None:
+        pending = _redis_get_json(client, _RECHECK_KEY)
+        if isinstance(pending, dict):
+            return pending
+    return dict(_local_recheck) or None
+
+
+def _set_recheck(logger, pending):
+    _local_recheck.clear()
+    if pending:
+        _local_recheck.update(pending)
+    client = _get_redis_client(logger)
+    if client is None:
+        return
+    try:
+        if pending:
+            client.set(_RECHECK_KEY, json.dumps(pending), ex=_RECHECK_TTL)
+        else:
+            client.delete(_RECHECK_KEY)
+    except Exception:
+        logger.debug("Packet Slapper: could not save the pending recheck", exc_info=True)
+
+
 def _format_popup_message(s):
     """Short one-line summary for the Dispatcharr notification popup.
 
@@ -862,6 +1128,12 @@ def _format_popup_message(s):
         parts.append(f"New exit IP (was {s['exit_ip_was']})")
     if s.get("buffering"):
         parts.append(f"Buffering {s['buffering'].split(' (')[0]}")  # count only: the popup is short
+    if s.get("vs_usual"):
+        parts.append("Unusual: " + ", ".join(short for short, _ in s["vs_usual"]))
+    if _fmt_plan_share(s):
+        parts.append(_fmt_plan_share(s))
+    if s.get("dispatcharr_traffic"):
+        parts.append(_fmt_traffic(s["dispatcharr_traffic"], short=True))
     return " | ".join(parts)
 
 
@@ -871,8 +1143,8 @@ def _format_ui_message(s):
     Fields are separated with ' | ' and the numbers you care about come first.
     """
     parts = [
-        f"\u2b07 {s['download_mbps']} Mbps",
-        f"\u2b06 {s['upload_mbps']} Mbps",
+        f"\u2b07 {s['download_mbps']} Mbps{_plan_suffix(s, 'download')}",
+        f"\u2b06 {s['upload_mbps']} Mbps{_plan_suffix(s, 'upload')}",
         f"Ping {s['latency_ms']} ms (jitter {s['jitter_ms']} ms)",
     ]
     loaded = _fmt_loaded(s)
@@ -891,10 +1163,21 @@ def _format_ui_message(s):
         parts.append(s["distance"])
     if s.get("buffering"):
         parts.append(f"Buffering {s['buffering']}")
+    if s.get("dispatcharr_traffic"):
+        parts.append(f"Dispatcharr during this test: {_fmt_traffic(s['dispatcharr_traffic'])}")
+    if s.get("usual"):
+        unusual = "; ".join(short for short, _ in s.get("vs_usual") or [])
+        parts.append(f"Usual {_fmt_usual(s['usual'])}" + (f" ({unusual})" if unusual else ""))
     parts.append(s["time_local"])
     if s.get("result_url"):
         parts.append(s["result_url"])
     return " | ".join(parts)
+
+
+def _plan_suffix(s, key):
+    """' (90% of plan)', or '' without a plan figure."""
+    pct = _pct_of_plan(s.get(f"{key}_mbps"), (s.get("plan") or {}).get(key))
+    return f" ({pct}% of plan)" if pct is not None else ""
 
 
 def _discord_style(settings):
@@ -913,17 +1196,27 @@ def _format_discord_message(s, include_ip=False):
         f"> Latency: `{s['latency_ms']} ms` (Jitter: {s['jitter_ms']} ms)"
         + (f"\n> Loaded latency: {_fmt_loaded(s)}" if _fmt_loaded(s) else "")
         + (f"\n> Bufferbloat: {_fmt_bloat(s)}" if _fmt_bloat(s) else ""),
-        f"> Download: `{s['download_mbps']} Mbps`",
-        f"> Upload: `{s['upload_mbps']} Mbps`",
+        f"> Download: `{s['download_mbps']} Mbps`{_plan_suffix(s, 'download')}",
+        f"> Upload: `{s['upload_mbps']} Mbps`{_plan_suffix(s, 'upload')}",
         f"> Packet Loss: `{_fmt_loss(s['packet_loss'], ' ')}`",
     ]
     if s["distance"] != "N/A":
         lines.append(f"> Distance: {s['distance']}")
     if s.get("buffering"):
         lines.append(f"> Buffering: {s['buffering']}")
+    if s.get("dispatcharr_traffic"):
+        lines.append(f"> Dispatcharr during this test: {_fmt_traffic(s['dispatcharr_traffic'])}")
+    if s.get("usual"):
+        lines.append(f"> Compared with usual: {_usual_text(s, ' · ')}")
     if s.get("result_url"):
         lines.append(f"> Result: <{s['result_url']}>")  # <...> stops Discord adding a preview card
     return "\n".join(lines)
+
+
+def _plan_line(s, key):
+    """'90% of plan' on its own line under a speed in a narrow embed field, or ''."""
+    pct = _pct_of_plan(s.get(f"{key}_mbps"), (s.get("plan") or {}).get(key))
+    return f"\n{pct}% of plan" if pct is not None else ""
 
 
 def _loaded_short(s):
@@ -942,8 +1235,8 @@ def _discord_embed(s, include_ip=False):
     (speeds and ping, then jitter, loss and loaded ping); server, ISP and the result
     link get full-width lines below, where longer text has room."""
     fields = [
-        {"name": "\u2b07 Download", "value": f"**{s['download_mbps']}** Mbps", "inline": True},
-        {"name": "\u2b06 Upload", "value": f"**{s['upload_mbps']}** Mbps", "inline": True},
+        {"name": "\u2b07 Download", "value": f"**{s['download_mbps']}** Mbps{_plan_line(s, 'download')}", "inline": True},
+        {"name": "\u2b06 Upload", "value": f"**{s['upload_mbps']}** Mbps{_plan_line(s, 'upload')}", "inline": True},
         {"name": "\u23f1 Ping", "value": f"**{s['latency_ms']}** ms", "inline": True},
         {"name": "\u3030 Jitter", "value": f"{s['jitter_ms']} ms", "inline": True},
         {"name": "\U0001f4e6 Packet loss", "value": _fmt_loss(s['packet_loss'], ' '), "inline": True},
@@ -972,6 +1265,11 @@ def _discord_embed(s, include_ip=False):
     fields.append({"name": "\U0001f310 ISP", "value": isp, "inline": False})
     if s.get("buffering"):
         fields.append({"name": "\U0001f4fa Buffering", "value": _clip(s["buffering"], 300), "inline": False})
+    if s.get("dispatcharr_traffic"):
+        fields.append({"name": "\U0001f4e1 Dispatcharr during this test",
+                       "value": _fmt_traffic(s["dispatcharr_traffic"]), "inline": False})
+    if s.get("usual"):
+        fields.append({"name": "\U0001f4ca Compared with usual", "value": _clip(_usual_text(s, "\n"), 500), "inline": False})
 
     embed = {
         "title": "Packet Slapper speedtest",
@@ -983,6 +1281,14 @@ def _discord_embed(s, include_ip=False):
         embed["url"] = s["result_url"]  # the title links to the result page too
         fields.append({"name": "\U0001f517 Result", "value": f"[View on speedtest.net]({s['result_url']})", "inline": False})
     return {"embeds": [embed]}
+
+
+def _usual_text(s, sep):
+    """'Normal · usual ⬇ 881 · ⬆ 37 Mbps · ping 13 ms', or what's off, then the usual numbers."""
+    usual = f"usual {_fmt_usual(s['usual'])}"
+    if not s.get("vs_usual"):
+        return f"Normal \u00b7 {usual}"
+    return sep.join([f"\u26a0 {short}" for short, _ in s["vs_usual"]] + [usual[0].upper() + usual[1:]])
 
 
 def _exit_change_text(s, include_ip):
@@ -1491,6 +1797,9 @@ def _evaluate_alerts(summary, settings, logger):
         alerts["bloat"] = (f"Bloat {grade}",
                            f"Bufferbloat grade {grade} (+{summary['bufferbloat_ms']:.0f} ms under load) is worse than "
                            f"your {worst} alert. Smart Queue / SQM on the router usually fixes this.")
+    if settings.get("alert_vs_usual", False) and summary.get("vs_usual"):
+        alerts["usual"] = (", ".join(short for short, _ in summary["vs_usual"]),
+                           " ".join(detail for _, detail in summary["vs_usual"]))
     return alerts
 
 
@@ -1527,9 +1836,10 @@ def _discord_post_mode(settings):
     return "alerts" if str(settings.get("discord_post_mode") or "every").lower() == "alerts" else "every"
 
 
-def _alert_payload(payload, alerts, cleared, style):
-    """Mark a result post as an alert (or a recovery). Returns the payload unchanged when neither."""
-    if not alerts and not cleared:
+def _alert_payload(payload, alerts, cleared, style, notes=()):
+    """Mark a result post as an alert (or a recovery), with any notes (about a recheck) below.
+    Returns the payload unchanged when there's nothing to add."""
+    if not alerts and not cleared and not notes:
         return payload
     lines = []
     if alerts:
@@ -1537,13 +1847,14 @@ def _alert_payload(payload, alerts, cleared, style):
     if cleared:
         names = ", ".join(short for short, _ in cleared.values())
         lines.append(f"\u2705 Back to normal ({names})" if not alerts else f"\u2705 Cleared: {names}")
+    lines += list(notes)
     if style == "plain":
         return "\n".join(lines) + "\n" + payload
     embed = dict(payload["embeds"][0])
     if alerts:
         embed["title"] = "\u26a0 Packet Slapper speedtest"
         embed["color"] = 0xE74C3C if "vpn" in alerts else 0xF39C12  # red for a leak, amber otherwise
-    else:
+    elif cleared:
         embed["title"] = "\u2705 Packet Slapper speedtest"
     embed["description"] = _clip("\n".join(lines), 1500)
     return {"embeds": [embed]}
@@ -1557,6 +1868,42 @@ def _alert_popup_suffix(alerts, cleared):
     return ""
 
 
+def _apply_recheck(alerts, previous_alerts, settings, logger, manual):
+    """Hold back new alerts from a scheduled test until a second test confirms them.
+
+    Returns (alerts to report now, notes for the Discord post, a note for the popup).
+    A scheduled test that trips a new alert (other than a VPN leak) starts a recheck in
+    5 minutes instead of alerting. The next scheduled test, normally that recheck, reports
+    whatever it finds, with a note saying whether it confirmed the first result.
+    Run speedtest now always reports at once and leaves a pending recheck alone.
+    """
+    if manual:
+        return alerts, [], ""
+    minutes = _RECHECK_DELAY // 60
+    pending = _get_recheck(logger)
+    if pending:
+        _set_recheck(logger, None)
+        held = pending.get("codes") or []
+        names = ", ".join(pending.get("names") or held)
+        if any(code in alerts for code in held):
+            logger.info(f"Packet Slapper: recheck confirmed {names}")
+            return alerts, [f"\U0001f501 Confirmed by a second test {minutes} minutes after the first"], ""
+        logger.info(f"Packet Slapper: recheck looks fine; not alerting on {names}")
+        return alerts, [f"\U0001f501 Rechecked: the earlier {names} was a blip"], ""
+    if not settings.get("recheck_before_alerting", True):
+        return alerts, [], ""
+    new = {c: v for c, v in alerts.items() if c not in previous_alerts}
+    if not new or not all(code in _RECHECKABLE for code in new):
+        return alerts, [], ""
+    names = ", ".join(v[0] for v in new.values())
+    _set_recheck(logger, {"at": time.time() + _RECHECK_DELAY, "codes": list(new),
+                          "names": [v[0] for v in new.values()]})
+    logger.info(f"Packet Slapper: {names} on this test; testing again in {minutes} minutes before alerting")
+    kept = {c: v for c, v in alerts.items() if c not in new}
+    return (kept, [f"\U0001f501 {names} on this test; testing again in {minutes} minutes before alerting"],
+            f" | \U0001f501 Rechecking in {minutes} min: {names}")
+
+
 def _execute_run(settings, logger, manual=False, progress=None):
     progress = progress or (lambda percent, message=None: None)
     prometheus = bool(settings.get("prometheus_enabled", False))
@@ -1564,6 +1911,9 @@ def _execute_run(settings, logger, manual=False, progress=None):
         logger.info("Packet Slapper: skipping scheduled run, active streams detected")
         if prometheus:
             _publish_skip(logger)
+        if _get_recheck(logger):
+            _set_recheck(logger, None)
+            logger.info("Packet Slapper: recheck skipped (someone is watching); the alert was not sent")
         return {"status": "skipped", "message": "Active streams detected; run skipped"}
 
     watching_note = ""
@@ -1586,9 +1936,17 @@ def _execute_run(settings, logger, manual=False, progress=None):
     try:
         server_id = _clean_server_id(settings.get("server_id"))
         progress(15, "Testing ping, download and upload (about 30 seconds)")
+        before = _traffic_snapshot(logger)
         result = _run_speedtest(logger, server_id, _auto_update(settings))
+        traffic = _traffic_during(before, _traffic_snapshot(logger))
         summary = _summarize_result(result, tz_name)
+        if traffic:
+            summary["dispatcharr_traffic"] = traffic
         _note_exit_change(summary, logger)
+        _note_usual(summary, logger)
+        plan = _plan(settings, logger)
+        if plan:
+            summary["plan"] = plan
     except Exception as exc:
         logger.error(f"Packet Slapper: speedtest failed: {exc}", exc_info=not isinstance(exc, RuntimeError))
         previous = _load_alert_state(logger)
@@ -1596,6 +1954,9 @@ def _execute_run(settings, logger, manual=False, progress=None):
         # A failed test can't tell whether the other alerts still apply, so they're kept as they were.
         alerts = dict(previous_alerts)
         alerts["failed"] = ("Test failed", f"Speedtest failed: {_clip(str(exc), 300)}")
+        _add_to_history({"at": time.time(), "ok": False}, logger)
+        if not manual and _get_recheck(logger):
+            _set_recheck(logger, None)  # the failure is reported instead
         if _discord_post_mode(settings) == "every" or "failed" not in previous_alerts:
             _post_to_discord(webhook_url, _discord_error_payload(str(exc), style), logger)
         _save_alert_state(logger, alerts, previous)
@@ -1614,12 +1975,14 @@ def _execute_run(settings, logger, manual=False, progress=None):
     previous = _load_alert_state(logger)
     previous_alerts = {c: tuple(v) for c, v in (previous.get("alerts") or {}).items()}
     alerts = _evaluate_alerts(summary, settings, logger)
+    alerts, notes, recheck_note = _apply_recheck(alerts, previous_alerts, settings, logger, manual)
     cleared = {c: v for c, v in previous_alerts.items() if c not in alerts}
     for _, detail in alerts.values():
         logger.warning(f"Packet Slapper: alert: {detail}")
     if cleared and not alerts:
         logger.info("Packet Slapper: all alerts cleared")
-    ui_message = _format_popup_message(summary) + _alert_popup_suffix(alerts, cleared) + watching_note
+    ui_message = (_format_popup_message(summary) + _alert_popup_suffix(alerts, cleared)
+                  + recheck_note + watching_note)
     alert_names = [name for name, _ in alerts.values()]
 
     if _discord_post_mode(settings) == "every":
@@ -1630,7 +1993,7 @@ def _execute_run(settings, logger, manual=False, progress=None):
     posted = None
     if post:
         payload = _discord_result_payload(summary, style, _discord_include_ip(settings))
-        posted = _post_to_discord(webhook_url, _alert_payload(payload, alerts, cleared, style), logger)
+        posted = _post_to_discord(webhook_url, _alert_payload(payload, alerts, cleared, style, notes), logger)
     _save_alert_state(logger, alerts, previous)
     if posted is True:
         ui_message += " | Discord \u2713"
@@ -1899,6 +2262,11 @@ def _redis_get_json(client, key):
         return None
 
 
+# Kept out of the Prometheus key: the exit IP travels further there than in the Dispatcharr
+# UI, and the rest isn't a single number.
+_NOT_IN_METRICS = ("exit_ip", "exit_ip_was", "buffering", "usual", "vs_usual", "plan", "dispatcharr_traffic")
+
+
 def _publish_metrics(logger, ok, summary=None):
     """Write this run to the key the Dispatcharr Exporter reads. Returns True once Redis confirms it.
 
@@ -1925,7 +2293,7 @@ def _publish_metrics(logger, ok, summary=None):
                 state["last_success_timestamp_seconds"] = now
                 # The exit IP stays out of the metrics key: Prometheus data tends to travel
                 # further (Grafana, shared dashboards) than the Dispatcharr UI does.
-                state["result"] = {k: v for k, v in summary.items() if k not in ("exit_ip", "exit_ip_was", "buffering")}
+                state["result"] = {k: v for k, v in summary.items() if k not in _NOT_IN_METRICS}
             try:
                 payload = json.dumps(state, allow_nan=False)
             except ValueError as exc:  # bad data, retrying can't fix it
@@ -2089,7 +2457,7 @@ def _test_running(client):
     return False
 
 
-def _scheduled_run(sched, client, settings, logger):
+def _scheduled_run(sched, client, settings, logger, recheck=False):
     """Start one scheduled test. Returns "skipped", "busy", "queued", or a finished run's status.
 
     The scheduler checks whether anyone is watching (or recording) and whether a test is
@@ -2102,13 +2470,16 @@ def _scheduled_run(sched, client, settings, logger):
         if settings.get("prometheus_enabled", False):
             _publish_skip(logger)
         _record_last_run(logger, {"status": "skipped"}, manual=False)
+        if recheck:
+            _set_recheck(logger, None)
+            logger.info("Packet Slapper: recheck skipped (someone is watching); the alert was not sent")
         return "skipped"
     if _test_running(client):
         logger.info("Packet Slapper: a speedtest is already running; trying again shortly")
         return "busy"
     if sched.dispatch is not None:
         try:
-            sched.dispatch("run_now", {"scheduled": True})
+            sched.dispatch("run_now", {"scheduled": True, "recheck": True} if recheck else {"scheduled": True})
             return "queued"
         except Exception as exc:
             logger.warning(f"Packet Slapper: couldn't queue the scheduled test ({exc}); running it here instead")
@@ -2223,6 +2594,21 @@ def _scheduler_tick(sched, client, settings, logger, holding):
     return True
 
 
+def _recheck_tick(sched, client, settings, logger):
+    """Start a pending recheck once it's due. It's marked started so it's queued only once;
+    the test itself clears it when it reports."""
+    pending = _get_recheck(logger)
+    if not pending or pending.get("started") or (pending.get("at") or 0) > time.time():
+        return
+    if _test_running(client):
+        return  # try again next tick
+    _set_recheck(logger, dict(pending, started=time.time()))
+    try:
+        _scheduled_run(sched, client, settings, logger, recheck=True)
+    except Exception:
+        logger.exception("Packet Slapper: unhandled error in recheck")
+
+
 class _Scheduler:
     """The schedule, run as this plugin's persistent service.
 
@@ -2299,6 +2685,7 @@ class _Scheduler:
                     elif _acquire_leadership(client, self.leader_id):
                         _scheduler_tick(self, client, settings, logger, holding)
                         holding = True
+                        _recheck_tick(self, client, settings, logger)
                     elif holding or not standing_by:
                         # Another scheduler holds the lock: leave the schedule to it.
                         self.state.clear()
@@ -2431,6 +2818,22 @@ def _describe_scheduler(settings, logger):
         parts.append(f"Last run {_short_time(last['at'], settings)} ({kind}) {icon} {last.get('detail')}".replace("  ", " "))
     else:
         parts.append("No runs yet")
+
+    usual = _usual(_load_history())
+    if usual:
+        failed = f", {usual['failed']} failed" if usual["failed"] else ""
+        share = _fmt_plan_share(dict(usual, plan=_plan(settings, logger)))
+        share = f", {share}" if share else ""
+        parts.append(f"Usual {_fmt_usual(usual)} ({usual['tests']} tests in 7 days{failed}{share})")
+    else:
+        good = sum(1 for h in _load_history() if h.get("ok") and time.time() - h["at"] <= _USUAL_WINDOW)
+        parts.append(f"Usual numbers after {_USUAL_MIN_TESTS} tests ({good} so far)")
+
+    pending = _get_recheck(logger)
+    if pending:
+        names = ", ".join(pending.get("names") or [])
+        when = "running" if pending.get("started") else f"at {_short_time(pending['at'], settings)}"
+        parts.append(f"\U0001f501 Recheck {when} ({names})")
 
     buffering = _recent_buffering(logger)
     if buffering is not None:
