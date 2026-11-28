@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 2.3.0
 
 - Compared with usual: Packet Slapper keeps your last 100 results in its data folder and compares each test with your usual numbers (the median of your good tests from the last 7 days, once there are 5). Anything far off shows in the popup ("Unusual: ⬆ 43% of usual"), in a new Discord line ("📊 Compared with usual"), in the log, and Status shows your usual numbers. New "Alert: far off your usual numbers" setting (off by default). The usual numbers stay out of the Prometheus metrics.
 - Compared with your plan: new optional "Internet download speed" and "Internet upload speed" settings (what your plan promises). Each result then shows its share of your plan ("51% of plan") in Discord, the popup and the log, and Status shows your usual numbers as a share of plan.
