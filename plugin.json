@@ -411,6 +411,22 @@
       "section": "sec_alerts"
     },
     {
+      "id": "plan_download_mbps",
+      "label": "Internet download speed",
+      "type": "number",
+      "placeholder": "Not set",
+      "help_text": "Optional. The download speed your internet plan promises, in Mbps. Each result then shows its share, such as '90% of plan', in Discord, the popup and Status. Through a VPN, 85 to 95% is normal.",
+      "section": "sec_alerts"
+    },
+    {
+      "id": "plan_upload_mbps",
+      "label": "Internet upload speed",
+      "type": "number",
+      "placeholder": "Not set",
+      "help_text": "Optional. The upload speed your internet plan promises, in Mbps. Each result then shows its share, such as '51% of plan', in Discord, the popup and Status. Through a VPN, 85 to 95% is normal.",
+      "section": "sec_alerts"
+    },
+    {
       "id": "alert_min_download_mbps",
       "label": "Alert: download below (Mbps)",
       "type": "number",
@@ -471,11 +487,27 @@
       "section": "sec_alerts"
     },
     {
+      "id": "alert_vs_usual",
+      "label": "Alert: far off your usual numbers",
+      "type": "boolean",
+      "default": false,
+      "help_text": "Alerts when download or upload is under 60% of your usual, ping is more than double your usual (and 30 ms above it), or packet loss is 2 points above it. Usual is the median of your good tests from the last 7 days, once there are 5.",
+      "section": "sec_alerts"
+    },
+    {
       "id": "alert_buffering_per_hour",
       "label": "Alert: buffering per hour",
       "type": "number",
       "placeholder": "Off",
       "help_text": "Posts to Discord when Dispatcharr logs this many buffering events within an hour, together with the latest speedtest, so you can tell whether your connection was the problem. At most one alert an hour.",
+      "section": "sec_alerts"
+    },
+    {
+      "id": "recheck_before_alerting",
+      "label": "Recheck before alerting",
+      "type": "boolean",
+      "default": true,
+      "help_text": "When a scheduled test trips a new alert, test again 5 minutes later and alert only if that test trips it too. VPN alerts and failed tests are never held back. Run speedtest now always reports at once.",
       "section": "sec_alerts"
     },
     {
