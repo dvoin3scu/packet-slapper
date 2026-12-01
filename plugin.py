@@ -22,6 +22,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 from datetime import datetime, timezone
@@ -1318,6 +1319,41 @@ def _discord_test_payload(style):
     return {"embeds": [{"title": "\u2705 Packet Slapper", "description": "Test message: your webhook works.", "color": 0x2ECC71}]}
 
 
+# RFC 1918 and IPv6 unique-local: the address ranges a home network or Docker uses.
+_LAN_NETWORKS = tuple(
+    ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7")
+)
+
+
+def _webhook_url_allowed(webhook_url):
+    """https:// anywhere; http:// only to a receiver on the local network.
+
+    Local means a private, loopback or link-local IP, a single-label hostname (a Docker
+    service name such as "push"), or a .local/.lan/.internal/.home.arpa name. That lets a
+    self-hosted Discord-compatible relay on the LAN receive posts without TLS, while a public
+    URL (Discord itself) still has to use https.
+    """
+    try:
+        parsed = urllib.parse.urlsplit(webhook_url.strip())
+    except ValueError:
+        return False
+    scheme = (parsed.scheme or "").lower()
+    if scheme == "https":
+        return bool(parsed.hostname)
+    if scheme != "http":
+        return False
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if not host:
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        if host == "localhost" or "." not in host:
+            return True
+        return host.endswith((".local", ".lan", ".internal", ".home.arpa"))
+    return ip.is_loopback or ip.is_link_local or any(ip in net for net in _LAN_NETWORKS)
+
+
 def _post_to_discord(webhook_url, payload, logger):
     """payload: plain string or a Discord webhook JSON dict.
 
@@ -1327,8 +1363,11 @@ def _post_to_discord(webhook_url, payload, logger):
     if not webhook_url:
         logger.debug("Packet Slapper: no Discord webhook set (optional), skipping post")
         return None
-    if not webhook_url.lower().startswith("https://"):
-        logger.error("Packet Slapper: the Discord webhook URL must start with https://")
+    if not _webhook_url_allowed(webhook_url):
+        logger.error(
+            "Packet Slapper: the webhook URL must start with https:// "
+            "(http:// is only allowed for a private IP or a local hostname)"
+        )
         return False
 
     body = {"content": payload} if isinstance(payload, str) else payload

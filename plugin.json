@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Packet Slapper",
-  "version": "2.3.0",
+  "version": "2.3.0-lan.1",
   "description": "Runs scheduled or on-demand Ookla speedtests through Dispatcharr's own network connection, with alerts and optional Discord posts and Prometheus metrics.",
   "author": "write-erase",
   "min_dispatcharr_version": "0.34.0",
@@ -335,7 +335,7 @@
       "input_type": "password",
       "default": "",
       "placeholder": "https://discord.com/api/webhooks/…",
-      "help_text": "Results are posted to this Discord channel. Leave blank to see them only in Dispatcharr.",
+      "help_text": "Results are posted to this Discord channel. Leave blank to see them only in Dispatcharr. Any Discord-compatible receiver works: http:// is accepted for a private IP or a local hostname (e.g. a self-hosted relay on your LAN), https:// for everything else.",
       "section": "sec_discord"
     },
     {
